@@ -116,9 +116,11 @@ class TopicAnalyzer(BaseAnalyzer[SummaryTopic, list[dict]]):
                     and len(combined_text) > 2
                     and not combined_text.startswith("/")
                 ):
-                    # 清理消息内容
-                    cleaned_text = combined_text.replace("“", '"').replace("”", '"')
-                    cleaned_text = cleaned_text.replace("‘", "'").replace("’", "'")
+                    # 清理消息内容。
+                    # 注意：不要像旧实现那样把中文引号 “” 换成半角 "，否则模型在生成
+                    # JSON 的 detail 正文时会沿用半角引号，导致 JSON 非法、正文被截断。
+                    # 中文引号出现在 JSON 字符串里本来就是合法的。
+                    cleaned_text = combined_text
                     cleaned_text = cleaned_text.replace("\n", " ").replace("\r", " ")
                     cleaned_text = cleaned_text.replace("\t", " ")
                     cleaned_text = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", cleaned_text)

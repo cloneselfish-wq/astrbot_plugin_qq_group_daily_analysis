@@ -11,9 +11,12 @@ import re
 from ....utils.logger import logger
 
 
-def fix_json(text: str) -> str:
+def _legacy_fix_json(text: str) -> str:
     """
-    修复JSON格式问题，包括中文符号替换
+    旧的暴力修复实现，仅作为最后一层兜底。
+
+    它会全局替换中文标点、并用贪婪正则把整段文本当成一个字符串统一转义引号，
+    对正文有破坏性（中文逗号会变英文逗号），只在温和修复全部失败时启用。
 
     Args:
         text: 需要修复的JSON文本
@@ -78,6 +81,139 @@ def fix_json(text: str) -> str:
 
         return text.strip()
 
+    except Exception as e:
+        logger.error(f"JSON修复失败: {e}")
+        return text
+
+
+_STRING_END_CHARS = ",}]:"
+"""字符串结束引号后面允许出现的字符（忽略空白）。"""
+
+
+def _escape_inner_quotes(text: str) -> str:
+    """给 JSON 字符串值里未转义的内层双引号补上反斜杠。
+
+    LLM 经常在正文里直接写英文引号，例如 ``"detail": "...还引发了"你们很富有"..."``，
+    整个 JSON 因此非法。旧实现用一个贪婪正则把整段文本当成单个字符串再统一转义，
+    结果连结构引号也被转义，JSON 彻底报废，最终只能落到正则降级并截断正文。
+
+    这里改成状态机：只在“已经在字符串内部”时判断遇到的 ``"`` 是结束引号还是正文引号。
+    判据是其后（跳过空白）紧跟 ``,`` ``}`` ``]`` 或 ``:`` 才算结束，否则按正文引号转义。
+
+    Args:
+        text: 原始文本。
+
+    Returns:
+        内层引号已转义的文本。
+    """
+    out: list[str] = []
+    i = 0
+    total = len(text)
+    in_string = False
+    while i < total:
+        char = text[i]
+
+        if not in_string:
+            out.append(char)
+            if char == '"':
+                in_string = True
+            i += 1
+            continue
+
+        if char == "\\":
+            out.append(char)
+            if i + 1 < total:
+                out.append(text[i + 1])
+            i += 2
+            continue
+
+        if char != '"':
+            out.append(char)
+            i += 1
+            continue
+
+        probe = i + 1
+        while probe < total and text[probe] in " \t\r\n":
+            probe += 1
+        if probe >= total or text[probe] in _STRING_END_CHARS:
+            out.append(char)
+            in_string = False
+        else:
+            out.append('\\"')
+        i += 1
+    return "".join(out)
+
+
+def _strip_code_fence(text: str) -> str:
+    """去掉 markdown 代码块围栏并裁剪首尾空白。"""
+    cleaned = re.sub(r"```(?:json)?\s*", "", text)
+    cleaned = re.sub(r"```\s*$", "", cleaned)
+    return cleaned.strip()
+
+
+def _close_truncated_array(text: str) -> str:
+    """若 JSON 数组被截断，补到最后一个完整的对象。"""
+    if not text or text.endswith("]"):
+        return text
+    last_object = text.rfind("}")
+    if last_object > 0:
+        return text[: last_object + 1] + "]"
+    return text
+
+
+def _structural_repair(text: str, *, normalize_cjk_quotes: bool) -> str:
+    """修复常见的 JSON 结构问题，尽量不动正文标点。
+
+    Args:
+        text: 去掉代码围栏后的文本。
+        normalize_cjk_quotes: 是否把中文引号归一成英文引号（仅键值边界场景需要）。
+
+    Returns:
+        结构修复后的文本。
+    """
+    if normalize_cjk_quotes:
+        text = text.replace("“", '"').replace("”", '"')
+    text = _escape_inner_quotes(text)
+    text = re.sub(r"}\s*\{", "}, {", text)
+    text = re.sub(r"]\s*\{", "], {", text)
+    text = re.sub(r",\s*}", "}", text)
+    text = re.sub(r",\s*]", "]", text)
+    return _close_truncated_array(text).strip()
+
+
+def _is_loadable(text: str) -> bool:
+    """判断文本能否被 ``json.loads`` 直接解析。"""
+    try:
+        json.loads(text)
+        return True
+    except Exception:
+        return False
+
+
+def fix_json(text: str) -> str:
+    """修复 JSON 格式问题，返回最可能被解析成功的文本。
+
+    依次尝试：原文 → 温和结构修复 → 中文引号归一 + 结构修复 → 旧的暴力修复。
+    第一份能通过 ``json.loads`` 的结果会被直接返回，因此稳定合法的 JSON 不会被
+    任何替换污染（尤其是正文里的中文逗号与引号）。
+
+    Args:
+        text: 需要修复的JSON文本
+
+    Returns:
+        修复后的JSON文本
+    """
+    try:
+        cleaned = _strip_code_fence(text)
+        candidates = [
+            cleaned,
+            _structural_repair(cleaned, normalize_cjk_quotes=False),
+            _structural_repair(cleaned, normalize_cjk_quotes=True),
+        ]
+        for candidate in candidates:
+            if candidate and _is_loadable(candidate):
+                return candidate
+        return _legacy_fix_json(text)
     except Exception as e:
         logger.error(f"JSON修复失败: {e}")
         return text
@@ -189,13 +325,25 @@ def extract_topics_with_regex(result_text: str, max_topics: int) -> list[dict]:
     """
     try:
         # 更强的正则表达式提取话题信息，处理转义字符
-        # 匹配每个完整的话题对象
-        topic_pattern = r'\{\s*"topic":\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*"contributors":\s*\[(.*?)\],?\s*"detail":\s*"([^"]*(?:\\.[^"]*)*)"\s*\}'
+        # 匹配每个完整的话题对象。
+        # 关键点：detail 用非贪婪 (.*?) 配后瞻锚定后续字段，这样正文里的半角双引号
+        # （LLM 常直接写 "xxx" 而不转义）不会再被当成字符串边界把正文切断。
+        topic_pattern = (
+            r'\{\s*"topic"\s*:\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*'
+            r'"contributors"\s*:\s*\[(.*?)\]\s*,\s*'
+            r'"detail"\s*:\s*"(.*?)"\s*'
+            r'(?=,\s*"[A-Za-z_][A-Za-z0-9_]*"\s*:|\}\s*)'
+        )
         matches = re.findall(topic_pattern, result_text, re.DOTALL)
 
         if not matches:
-            # 尝试更宽松的匹配
-            topic_pattern = r'"topic":\s*"([^"]*(?:\\.[^"]*)*)"[^}]*"contributors":\s*\[(.*?)\][^}]*"detail":\s*"([^"]*(?:\\.[^"]*)*)"'
+            # 尝试更宽松的匹配（字段顺序可能不同）
+            topic_pattern = (
+                r'"topic"\s*:\s*"([^"]*(?:\\.[^"]*)*)"[^}]*?'
+                r'"contributors"\s*:\s*\[(.*?)\]'
+                r'[^}]*?"detail"\s*:\s*"(.*?)"\s*'
+                r'(?=,\s*"[A-Za-z_][A-Za-z0-9_]*"\s*:|\}\s*$)'
+            )
             matches = re.findall(topic_pattern, result_text, re.DOTALL)
 
         topics = []
@@ -241,12 +389,24 @@ def extract_user_titles_with_regex(result_text: str, max_count: int) -> list[dic
         titles = []
 
         # 正则模式：匹配完整的用户称号对象
-        pattern = r'\{\s*"name":\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*"user_id":\s*"([^"]+)"\s*,\s*"title":\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*"mbti":\s*"([^"]+)"\s*,\s*"reason":\s*"([^"]*(?:\\.[^"]*)*)"\s*\}'
+        pattern = (
+            r'\{\s*"name"\s*:\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*'
+            r'"user_id"\s*:\s*"([^"]+)"\s*,\s*'
+            r'"title"\s*:\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*'
+            r'"mbti"\s*:\s*"([^"]+)"\s*,\s*'
+            r'"reason"\s*:\s*"(.*?)"\s*\}'
+        )
         matches = re.findall(pattern, result_text, re.DOTALL)
 
         if not matches:
             # 尝试更宽松的匹配（字段顺序可变）
-            pattern = r'"name":\s*"([^"]*(?:\\.[^"]*)*)"[^}]*"user_id":\s*"([^"]+)"[^}]*"title":\s*"([^"]*(?:\\.[^"]*)*)"[^}]*"mbti":\s*"([^"]+)"[^}]*"reason":\s*"([^"]*(?:\\.[^"]*)*)"'
+            pattern = (
+                r'"name"\s*:\s*"([^"]*(?:\\.[^"]*)*)"[^}]*?'
+                r'"user_id"\s*:\s*"([^"]+)"[^}]*?'
+                r'"title"\s*:\s*"([^"]*(?:\\.[^"]*)*)"[^}]*?'
+                r'"mbti"\s*:\s*"([^"]+)"[^}]*?'
+                r'"reason"\s*:\s*"(.*?)"\s*\}'
+            )
             matches = re.findall(pattern, result_text, re.DOTALL)
 
         for match in matches[:max_count]:
@@ -289,12 +449,20 @@ def extract_golden_quotes_with_regex(result_text: str, max_count: int) -> list[d
         quotes = []
 
         # 正则模式：匹配完整的金句对象
-        pattern = r'\{\s*"content":\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*"sender":\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*"reason":\s*"([^"]*(?:\\.[^"]*)*)"\s*\}'
+        pattern = (
+            r'\{\s*"content"\s*:\s*"(.*?)"\s*,\s*'
+            r'"sender"\s*:\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*'
+            r'"reason"\s*:\s*"(.*?)"\s*\}'
+        )
         matches = re.findall(pattern, result_text, re.DOTALL)
 
         if not matches:
             # 尝试更宽松的匹配（字段顺序可变）
-            pattern = r'"content":\s*"([^"]*(?:\\.[^"]*)*)"[^}]*"sender":\s*"([^"]*(?:\\.[^"]*)*)"[^}]*"reason":\s*"([^"]*(?:\\.[^"]*)*)"'
+            pattern = (
+                r'"content"\s*:\s*"(.*?)"\s*,\s*'
+                r'"sender"\s*:\s*"([^"]*(?:\\.[^"]*)*)"\s*,\s*'
+                r'"reason"\s*:\s*"(.*?)"\s*\}'
+            )
             matches = re.findall(pattern, result_text, re.DOTALL)
 
         for match in matches[:max_count]:

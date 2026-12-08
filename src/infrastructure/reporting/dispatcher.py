@@ -137,32 +137,31 @@ class ReportDispatcher:
             logger.warning(f"[{trace_id}] 未设置 HTML 渲染函数，回退到文本模式。")
             return await self._dispatch_text(group_id, analysis_result, platform_id)
 
-        # 2. 生成图片
-        image_url = None
-        try:
-            # 定义头像获取回调，请求小尺寸头像以优化性能
-            async def avatar_url_getter(
-                user_id: str, size: int | None = None
-            ) -> str | None:
-                if not platform_id:
-                    return None
-                adapter = self.message_sender.bot_manager.get_adapter(platform_id)
-                if adapter:
-                    return await adapter.get_user_avatar_url(user_id, size=size or 40)
+        # 定义头像获取回调，请求小尺寸头像以优化性能
+        async def avatar_url_getter(
+            user_id: str, size: int | None = None
+        ) -> str | None:
+            if not platform_id:
                 return None
+            adapter = self.message_sender.bot_manager.get_adapter(platform_id)
+            if adapter:
+                return await adapter.get_user_avatar_url(user_id, size=size or 40)
+            return None
 
-            trace = TraceContext.current()
-            override_theme = (
-                str(trace.metadata.get("override_template_name") or "").strip()
-                if trace
-                else ""
-            )
-            template_theme: str = (
-                override_theme
-                or self.config_manager.get_report_template()
-                or "scrapbook"
-            )
+        # 2. 生成图片
+        trace = TraceContext.current()
+        override_theme = (
+            str(trace.metadata.get("override_template_name") or "").strip()
+            if trace
+            else ""
+        )
+        template_theme: str = (
+            override_theme or self.config_manager.get_report_template() or "scrapbook"
+        )
 
+        image_url: str | None = None
+        html_for_retry: str | None = None
+        try:
             if trace:
                 with trace.span(
                     AnalysisStage.RENDER_REPORT,
@@ -170,7 +169,7 @@ class ReportDispatcher:
                 ):
                     (
                         image_url,
-                        _html_content,
+                        html_for_retry,
                     ) = await self.report_generator.generate_image_report(
                         analysis_result,
                         group_id,
@@ -183,7 +182,7 @@ class ReportDispatcher:
             else:
                 (
                     image_url,
-                    _html_content,
+                    html_for_retry,
                 ) = await self.report_generator.generate_image_report(
                     analysis_result,
                     group_id,
@@ -196,6 +195,17 @@ class ReportDispatcher:
         except Exception as e:
             logger.error(f"[{trace_id}] Failed to generate image report: {e}")
             # image_url and html_content remain None
+
+        # 3. 渲染彻底失败时登记延时补渲染，远端端点恢复后自动补发图片
+        if not image_url and html_for_retry:
+            self._schedule_deferred_image(
+                group_id=group_id,
+                platform_id=platform_id,
+                analysis_result=analysis_result,
+                template_theme=template_theme,
+                avatar_url_getter=avatar_url_getter,
+                trace_id=trace_id,
+            )
 
         # 4. 发送图片
         sent = False
@@ -341,6 +351,69 @@ class ReportDispatcher:
             f"[{trace_id}] Image dispatch failed, falling back to text report."
         )
         return await self._dispatch_text(group_id, analysis_result, platform_id)
+
+    def _schedule_deferred_image(
+        self,
+        *,
+        group_id: str,
+        platform_id: str | None,
+        analysis_result: AnalysisResultPayload,
+        template_theme: str,
+        avatar_url_getter: Callable[[str, int | None], Awaitable[str | None]],
+        trace_id: str,
+    ) -> bool:
+        """登记远端渲染失败后的延时补渲染任务。
+
+        Args:
+            group_id: 群组 ID。
+            platform_id: 平台 ID。
+            analysis_result: 分析结果，用于重新装配渲染数据。
+            template_theme: 报告模板主题。
+            avatar_url_getter: 头像获取回调。
+            trace_id: 追踪 ID，同时作为任务去重键。
+
+        Returns:
+            bool: 是否成功登记。
+        """
+        generator = self.report_generator
+        render_func = self._html_render_func
+        if generator is None or render_func is None:
+            return False
+
+        async def render_factory() -> str | None:
+            image_path, _html = await generator.generate_image_report(
+                analysis_result,
+                group_id,
+                render_func,
+                avatar_url_getter=avatar_url_getter,
+                avatar_cache_namespace=platform_id,
+                allow_alphanumeric_user_ids=self._is_qq_official(platform_id),
+                template_theme=template_theme,
+            )
+            return image_path
+
+        async def on_image(image_path: str) -> None:
+            caption = (
+                "补发：图片版报告（首次渲染时远端渲染服务过载，现已恢复）"
+                if self.config_manager.get_show_report_caption()
+                else ""
+            )
+            sent = await self.message_sender.send_image_smart(
+                group_id, image_path, caption, platform_id
+            )
+            if not sent:
+                logger.warning(f"[{trace_id}] 补发图片报告失败，群: {group_id}")
+                return
+            try:
+                await self._try_upload_image(group_id, image_path, platform_id)
+            except Exception as exc:
+                logger.warning(f"[{trace_id}] 补发图片备份失败: {exc}")
+
+        return generator.schedule_deferred_render(
+            job_key=trace_id or f"{group_id}_{int(time.time())}",
+            render_factory=render_factory,
+            on_image=on_image,
+        )
 
     async def _dispatch_html(
         self,

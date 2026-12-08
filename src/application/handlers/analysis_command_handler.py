@@ -35,7 +35,7 @@ from ..services.analysis_application_service import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from astrbot.api.event import AstrMessageEvent, MessageEventResult
 
@@ -279,6 +279,92 @@ class AnalysisCommandHandler:
             if trace_id and self.active_task_manager:
                 await self.active_task_manager.finish_task(trace_id)
 
+    def _schedule_deferred_render(
+        self,
+        *,
+        group_id: str,
+        platform_id: str | None,
+        analysis_result: AnalysisResultPayload,
+        template_theme: str,
+        avatar_url_getter: Callable[[str, int | None], Awaitable[str | None]],
+        nickname_getter: Callable[[str], Awaitable[str | None]],
+        is_qq_official: bool,
+        adapter: PlatformAdapterProtocol,
+        trace_id: str,
+    ) -> bool:
+        """登记远端渲染失败后的延时补渲染任务。
+
+        远端公共 T2I 端点晚高峰会整段不可用，两轮即时重试跨不过这种窗口。
+        本方法在图片渲染彻底失败、即将降级为文本报告时调用，由调度器按配置
+        间隔重新渲染，成功后把图片补发到群里。
+
+        Args:
+            group_id: 群组 ID。
+            platform_id: 平台 ID。
+            analysis_result: 分析结果，用于重新装配渲染数据。
+            template_theme: 报告模板主题。
+            avatar_url_getter: 头像获取回调。
+            nickname_getter: 成员昵称获取回调。
+            is_qq_official: 是否为 QQ 官方机器人平台。
+            adapter: 平台适配器，用于补发图片。
+            trace_id: 追踪 ID，同时作为任务去重键。
+
+        Returns:
+            bool: 是否成功登记。
+        """
+        generator = self.report_generator
+
+        async def render_factory() -> str | None:
+            image_path, _html = await generator.generate_image_report(
+                analysis_result,
+                group_id,
+                self.html_render,
+                avatar_url_getter=avatar_url_getter,
+                nickname_getter=nickname_getter,
+                avatar_cache_namespace=platform_id,
+                allow_alphanumeric_user_ids=is_qq_official,
+                template_theme=template_theme,
+            )
+            return image_path
+
+        async def on_image(image_path: str) -> None:
+            caption = (
+                "补发：图片版报告（首次渲染时远端渲染服务过载，现已恢复）"
+                if self.config_manager.get_show_report_caption()
+                else ""
+            )
+            if not await adapter.send_image(group_id, image_path, caption=caption):
+                logger.warning(f"补发图片报告失败，群: {group_id}")
+                return
+            try:
+                save_history = getattr(
+                    self.plugin_instance, "_save_report_to_history", None
+                )
+                if callable(save_history):
+                    save_history(image_path, group_id, trace_id=trace_id or None)
+                else:
+                    self._save_report_to_history(
+                        image_path, group_id, trace_id=trace_id or None
+                    )
+            except Exception as exc:
+                logger.warning(f"补发图片保存历史失败: {exc}")
+            try:
+                upload_img = getattr(self.plugin_instance, "_try_upload_image", None)
+                if callable(upload_img):
+                    res = upload_img(group_id, image_path, platform_id)
+                    if isawaitable(res):
+                        await res
+                else:
+                    await self._try_upload_image(group_id, image_path, platform_id)
+            except Exception as exc:
+                logger.warning(f"补发图片备份失败: {exc}")
+
+        return generator.schedule_deferred_render(
+            job_key=trace_id or f"{group_id}_{int(time.time())}",
+            render_factory=render_factory,
+            on_image=on_image,
+        )
+
     async def send_analysis_report(
         self, event: AstrMessageEvent, result: dict[str, object]
     ) -> AsyncGenerator[MessageEventResult]:
@@ -411,6 +497,18 @@ class AnalysisCommandHandler:
                     else:
                         await self._try_upload_image(group_id, image_url, platform_id)
                     return
+
+            self._schedule_deferred_render(
+                group_id=group_id,
+                platform_id=platform_id,
+                analysis_result=analysis_result,
+                template_theme=template_theme,
+                avatar_url_getter=avatar_url_getter,
+                nickname_getter=nickname_getter,
+                is_qq_official=is_qq_official,
+                adapter=adapter,
+                trace_id=trace.trace_id if trace else "",
+            )
 
             logger.warning(f"图片报告发送失败，正在发送文本回退报告。群: {group_id}")
             send_text = getattr(self.plugin_instance, "_send_text_reports", None)

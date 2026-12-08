@@ -1,5 +1,33 @@
 # 更新日志 (CHANGELOG)
 
+## [Unreleased] - 修复报告正文「说到一半就没了」：LLM 正文含半角引号导致 JSON 非法，正则降级把 detail 从引号处截断
+
+*   **✂️ 【内容完整性】修复核心热议话题 / 用户称号 / 金句正文被截断**：模型在 `detail`、`reason` 里引述群友原话时经常直接写半角双引号（如 `还引发了"你们很富有"的一波互相打趣。`）且不转义，整段 JSON 因此非法；旧的正则降级用 `"detail":\s*"([^"]*...)"` 匹配，遇到第一个内嵌引号就当成字符串结束，正文被腰斩。线上实例中 5 条话题全部断尾，其中一条只保留 28 字（实际 273 字）。现在 `detail` / `reason` / `content` 改为非贪婪 `(.*?)` 加后续字段锚定的方式提取，正文可跨过内嵌引号完整取回。
+*   **🔧 【JSON 修复】`fix_json` 改用状态机转义内层引号**：旧实现用一个贪婪正则 `"([^"]*(?:"[^"]*)*)"` 把整段文本当成单个字符串再统一转义，连结构引号也被转义，JSON 彻底报废后只能落到正则降级。新实现逐字符扫描，只有在字符串内部遇到 `"`、且其后（跳过空白）不是 `,` `}` `]` `:` 时才判定为正文引号并转义。
+*   **🧹 【JSON 修复】温和修复路径不再污染正文标点**：`fix_json` 改为「原文 → 温和结构修复 → 中文引号归一 + 结构修复 → 旧暴力实现」四级递进，第一份能通过 `json.loads` 的结果直接返回。合法 JSON 与正文里的中文逗号、中文引号不会再被替换成半角。
+*   **🚫 【校验】结构化校验不再因 LLM 额外字段整批作废**：`TopicItemModel` 等模型原为 `extra="forbid"`，模型只要多返回一个 `detail_user_format_ok` 就触发 `ValidationError`，导致即使 JSON 解析成功也会退化到正则降级。现统一改为 `extra="ignore"`，必填字段缺失仍会正常报错。
+*   **🗣 【提示词】构建话题提示词时不再把中文引号改成半角双引号**：`build_prompt` 清理群消息时原会把 `“”` 替换为 `"`，模型会模仿这种写法输出非法 JSON。中文引号在 JSON 字符串里本就合法，直接保留。
+*   **🧪 【测试】新增 `tests/test_json_inner_quotes.py`**：覆盖 `fix_json` 修复内嵌引号、合法 JSON 不被改动、不转换中文标点、话题/称号/金句正则完整取回正文、额外字段不导致校验失败等 8 个用例。
+
+## [Unreleased] - 新增 `deploy/render-shim`：把公网 T2I 换成本地 browserless 适配层（运维侧，不改插件代码）
+
+*   **🏠 【部署工具】新增 `deploy/render-shim/`**：一个只依赖 python3 + jinja2 的薄适配层，把 AstrBot 的 `POST /generate`（`{tmpl, json, tmpldata, options}`）翻译成 `browserless/chrome` 的 `POST /screenshot`，图片落盘后按 `{data: {id}}` 回给 AstrBot。配合 AstrBot 的 `t2i_endpoint` 使用即可把渲染切到本地，插件代码无需改动。
+*   **🛟 【兜底保留】本地失败自动回退公共端点**：适配层内部按 5 分钟缓存拉取官方端点列表（`api.soulter.top`），本地 browserless 失败时逐个回退，全部失败才向前端报 502。关掉该行为设 `REMOTE_FALLBACK=0`。
+*   **🧩 【踩坑留档】soulter 接口按 UA 拦截**：`api.soulter.top` 与 `t2i.soulter.top` 对 `Python-urllib` 默认 UA 直接返回 403，适配层的所有出站请求统一带浏览器 UA。
+*   **📄 【配套】systemd 单元 `render-shim.service`**：监听 docker 网桥 `172.20.0.1:18800`（只在内网可达），`StateDirectory=render-shim` 存放 1 小时 TTL 的渲染产物。
+*   **🖼 【渲染稳定性】外链图片改为本地缓存，杜绝图片拖死整页**：`waitUntil=networkidle2` 会一直等网络空闲，页面里只要有一张图卡住，整页就会拖到 navigation timeout——真实报告带 8 张角色立绘，其中 5 张走 `fastly.jsdelivr.net`（实测 TCP 握手 18.5s、TTFB 28.6s、还带 301），35 秒必然超时。现在适配层在渲染前扫出所有外链图片，并发下载到 `<SHIM_CACHE_DIR>/assets/`（7 天 TTL），把 URL 改写成本地 `GET /text2img/assets/<sha1>.<ext>`，browserless 走 docker 内网取图。命中镜像表时镜像优先；下载失败则替换为 1×1 透明图，保证单张图失联不会导致整页失败。实测真实报告：修复前 35s 超时失败，修复后冷缓存 6.6s、缓存命中 7.9s。
+*   **⚖️ 【踩坑留档】外链图片不要用 base64 内联**：8 张立绘内联后 HTML 从 2.6MB 涨到 6MB+，browserless 直接返回 `413 Payload Too Large`。大图必须走本地 HTTP 提供，而不是塞进 HTML。
+*   **📌 【运维提示】CDN 域名要选对**：插件默认 `cdn.jsdmirror.com`，实测 0.22s/张；`fastly.jsdelivr.net` 在国内基本不可用。若 `basic.profile_mapping_config` 里被改成 jsdelivr，需改回镜像域名。
+
+## [Unreleased] - 修复远程 T2I 渲染失败率偏高：端点故障转移失效、失败重试加退避、补齐渲染诊断记录、失败后延时补发图片
+
+*   **⏳ 【T2I 渲染稳定性】新增渲染失败后的延时补渲染补发**：远端公共端点晚高峰会整段不可用（实测 10-28 23:00 两个官方节点同时 502/429，持续约 10 分钟），两轮即时重试跨不过这种窗口。现在两轮渲染都失败时，先照常发文字版报告，同时把渲染任务排进 `DeferredRenderScheduler`，按配置间隔（默认 180s、300s）在后台重试，任一轮成功即补发图片并保存历史。新增配置项 `t2i_deferred_retry`（默认开）与 `t2i_deferred_retry_delays`（默认 `180,300`）；插件关闭时会取消所有排队任务。
+*   **🔀 【T2I 渲染稳定性】修复官方多端点故障转移失效**：渲染调用改用 `return_url=True`，由插件自行下载并校验结果。AstrBot 的 `download_image_by_url` 不校验 HTTP 状态码，会把 `502 Bad gateway` 页面或 `no available server` 文本当作图片落盘并返回“成功”，导致 `NetworkRenderStrategy` 内部的端点轮换永远不触发——官方注册的 2 个端点实际上只用到 1 个。切换到 `return_url=True` 后，非 200 响应会抛异常并正常轮换到下一个端点。
+*   **🖼 【校验前置】新增 `render_transport` 传输层**：下载渲染结果时校验状态码、体积与图片魔数，失败时返回可读原因，不再把错误页当图片交给下游。
+*   **🔁 【T2I 渲染稳定性】两轮渲染之间加入退避重试**：新增 `resolve_render_retry_backoff`，识别 `no available server`、`502/503/504`、`Gateway Timeout`、`deadline exceeded` 等网关瞬时错误时退避 8 秒，页面级错误（字体外链拉取失败导致的 500、返回非法图片头）退避 3 秒。此前两轮是背靠背发起，第二轮回退几乎必然落在同一批不可用实例上。
+*   **📊 【可观测性】失败轮次补齐诊断信息**：`render_attempts` 现在记录每轮的真实错误文本、耗时（`duration_ms`）与 HTML 体积（`html_size_kb`），不再统一写成「返回数据非合法图片头」。此前真实原因只进 `logger.warning`，随容器日志滚掉后无法回溯。
+*   **⏱ 【默认值收敛】渲染超时对齐服务端截止时间**：第一轮 50000→35000ms、第二轮 100000→90000ms（代码兜底值与 `_conf_schema.json` 同步）。远程 T2I 服务端约 30 秒即自行放弃并返回 500，客户端设置更长只是空等，反而推迟回退轮。
+
 ## [v5.7.9] - 修复清空定时分析时间后仍执行自动分析 (#259)，强化历史报告前端时序排序；加固分析任务生命周期与并发收尾 (#258)
 ---
 

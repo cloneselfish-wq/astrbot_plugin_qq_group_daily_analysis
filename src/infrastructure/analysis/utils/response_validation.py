@@ -4,7 +4,9 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 
 class TopicItemModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # 忽略 LLM 额外附加的辅助字段（例如 detail_user_format_ok）。
+    # 用 forbid 会让整批结果作废并退化到正则降级，进而截断正文。
+    model_config = ConfigDict(extra="ignore")
 
     topic: str
     contributors: list[str]
@@ -29,7 +31,7 @@ class TopicItemModel(BaseModel):
 
 
 class UserTitleItemModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     name: str
     user_id: str
@@ -44,7 +46,7 @@ class UserTitleItemModel(BaseModel):
 
 
 class GoldenQuoteItemModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     content: str
     sender: str
@@ -57,7 +59,7 @@ class GoldenQuoteItemModel(BaseModel):
 
 
 class QualityDimensionModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     name: str
     percentage: float
@@ -70,7 +72,7 @@ class QualityDimensionModel(BaseModel):
 
 
 class QualityReviewModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     title: str
     subtitle: str

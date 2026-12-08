@@ -30,6 +30,7 @@ from ..visualization.activity_charts import ActivityVisualizer
 from .avatar_service import (
     AvatarService,
 )
+from .deferred_render import DeferredRenderScheduler
 from .markdown_report_generator import (
     MarkdownReportGenerator,
 )
@@ -43,8 +44,14 @@ from .render_data_preparer import RenderDataPreparer
 from .render_diagnostics import (
     build_safe_report_path,
     diagnose_non_image_payload,
+    resolve_render_retry_backoff,
     resolve_t2i_viewport_options,
     sanitize_path_component,
+)
+from .render_transport import (
+    fetch_rendered_image,
+    is_remote_image_reference,
+    save_rendered_image,
 )
 from .templates import HTMLTemplates
 
@@ -84,6 +91,7 @@ class ReportGenerator(IReportGenerator):
     _avatar_session_lock: asyncio.Lock | None = None
     _avatar_session_concurrent_semaphore: asyncio.Semaphore | None = None
     _avatar_failure_cache: dict[str, float] | None = None
+    _deferred_render: DeferredRenderScheduler
 
     def __init__(self, config_manager: ConfigManager, data_dir: Path) -> None:
         """初始化报告生成器。
@@ -96,6 +104,7 @@ class ReportGenerator(IReportGenerator):
         self.data_dir = data_dir
         self.activity_visualizer = ActivityVisualizer()
         self.html_templates = HTMLTemplates(config_manager)
+        self._deferred_render = DeferredRenderScheduler()
         max_concurrent = int(self.config_manager.get_t2i_max_concurrent() or 2)
         self._render_semaphore = asyncio.Semaphore(max_concurrent)
         self._markdown_generator_inst = MarkdownReportGenerator(
@@ -233,6 +242,36 @@ class ReportGenerator(IReportGenerator):
         """诊断非图片响应并提取排查信息。"""
         return diagnose_non_image_payload(data)
 
+    def schedule_deferred_render(
+        self,
+        *,
+        job_key: str,
+        render_factory: Callable[[], Awaitable[str | None]],
+        on_image: Callable[[str], Awaitable[None]],
+    ) -> bool:
+        """登记一次延时补渲染任务。
+
+        远端公共 T2I 端点晚高峰会整段不可用，两轮即时重试跨不过这种窗口。
+        调用方在两轮渲染都失败后登记本任务，由调度器按配置间隔重新渲染，
+        成功则回调补发图片。
+
+        Args:
+            job_key: 任务唯一键，通常取 trace_id，用于去重。
+            render_factory: 重新渲染协程，返回图片路径，失败返回 None。
+            on_image: 渲染成功后的补发回调，入参为图片路径。
+
+        Returns:
+            bool: 是否成功登记。
+        """
+        if not self.config_manager.get_t2i_deferred_retry_enabled():
+            return False
+        return self._deferred_render.schedule(
+            job_key=job_key,
+            delays=self.config_manager.get_t2i_deferred_retry_delays(),
+            render_factory=render_factory,
+            on_image=on_image,
+        )
+
     async def generate_image_report(
         self,
         analysis_result: AnalysisResultPayload,
@@ -326,10 +365,14 @@ class ReportGenerator(IReportGenerator):
             async with self._render_semaphore:
                 logger.debug(f"[T2I] 已进入渲染队列 (群: {group_id})")
                 last_exception = None
+                last_diagnosis: str | None = None
+                html_error: str | None = None
+                t2i_render_ms = 0.0
 
                 for attempt, image_options in enumerate(render_strategies, 1):
                     viewport_description = "default"
                     html_error = None
+                    t2i_render_ms = 0.0
                     try:
                         image_options, viewport_description = (
                             self._resolve_t2i_viewport_options(
@@ -350,12 +393,24 @@ class ReportGenerator(IReportGenerator):
                         )
 
                         t2i_start_ts = time.perf_counter()
-                        image_data = await html_render_func(
+                        # return_url=True 时 AstrBot 会校验 HTTP 状态码并在失败时抛异常，
+                        # 从而真正走到下一个官方端点；False 分支会把 502/503 错误页
+                        # 当作图片落盘，端点故障转移形同虚设。
+                        render_result = await html_render_func(
                             html_content,
                             {},
-                            False,
+                            True,
                             image_options,
                         )
+                        if is_remote_image_reference(render_result):
+                            downloaded, download_error = await fetch_rendered_image(
+                                str(render_result)
+                            )
+                            if downloaded is None:
+                                raise RuntimeError(download_error or "渲染结果下载失败")
+                            image_data = save_rendered_image(downloaded)
+                        else:
+                            image_data = render_result
                         t2i_render_ms = round(
                             (time.perf_counter() - t2i_start_ts) * 1000, 2
                         )
@@ -392,6 +447,7 @@ class ReportGenerator(IReportGenerator):
                                     diag_info = self._diagnose_non_image_payload(
                                         raw_sample or actual_data_head
                                     )
+                                    html_error = diag_info
                                     logger.warning(
                                         f"[T2I] 渲染引擎返回了非图片数据: {diag_info}"
                                     )
@@ -519,9 +575,18 @@ class ReportGenerator(IReportGenerator):
                                 )
                                 return image_data, html_content
 
-                        logger.warning(
-                            f"渲染轮次 {attempt} ({image_options['type']}) 返回了无效或空数据"
-                        )
+                        if html_error:
+                            logger.warning(
+                                f"渲染轮次 {attempt} ({image_options['type']}) "
+                                f"渲染失败: {html_error}"
+                            )
+                        else:
+                            html_error = "渲染引擎返回空数据"
+                            logger.warning(
+                                f"渲染轮次 {attempt} ({image_options['type']}) "
+                                f"返回了无效或空数据"
+                            )
+                        last_diagnosis = html_error
                         trace_ctx = TraceContext.current()
                         if trace_ctx:
                             for s in reversed(trace_ctx._spans):
@@ -540,15 +605,24 @@ class ReportGenerator(IReportGenerator):
                                                 ),
                                                 "viewport": viewport_description,
                                                 "status": "failed",
-                                                "error": html_error
-                                                or "返回数据非合法图片头",
+                                                "duration_ms": t2i_render_ms,
+                                                "html_size_kb": html_size_kb,
+                                                "error": html_error,
                                             }
                                         )
                                     break
+
+                        if attempt < len(render_strategies):
+                            backoff = resolve_render_retry_backoff(html_error)
+                            logger.info(
+                                f"[T2I] 第 {attempt} 轮渲染失败，{backoff:.0f}s 后重试"
+                            )
+                            await asyncio.sleep(backoff)
 
                     except Exception as e:
                         logger.warning(f"渲染轮次 {attempt} 失败: {e}")
                         last_exception = e
+                        last_diagnosis = str(e)
                         trace_ctx = TraceContext.current()
                         if trace_ctx:
                             for s in reversed(trace_ctx._spans):
@@ -567,16 +641,23 @@ class ReportGenerator(IReportGenerator):
                                                 ),
                                                 "viewport": viewport_description,
                                                 "status": "failed",
+                                                "duration_ms": t2i_render_ms,
+                                                "html_size_kb": html_size_kb,
                                                 "error": str(e),
                                             }
                                         )
                                     break
-                                    break
                         if attempt < len(render_strategies):
-                            logger.debug("准备尝试下一轮回退策略")
+                            backoff = resolve_render_retry_backoff(str(e))
+                            logger.info(
+                                f"[T2I] 第 {attempt} 轮异常，{backoff:.0f}s 后重试"
+                            )
+                            await asyncio.sleep(backoff)
                         continue
 
-                logger.error(f"所有渲染尝试都失败。最后一个错误: {last_exception}")
+                logger.error(
+                    f"所有渲染尝试都失败。最后一个错误: {last_exception or last_diagnosis}"
+                )
                 return None, html_content
 
         except Exception as e:
@@ -1136,5 +1217,6 @@ class ReportGenerator(IReportGenerator):
 
     async def close(self) -> None:
         """关闭并释放资源。"""
+        await self._deferred_render.close()
         if hasattr(self, "_avatar_service"):
             await self._avatar_service.close()

@@ -1,0 +1,21 @@
+[Unit]
+Description=AstrBot T2I render shim (browserless adapter)
+Documentation=https://github.com/SXP-Simon/astrbot_plugin_qq_group_daily_analysis
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xudoro
+Group=xudoro
+StateDirectory=render-shim
+Environment=SHIM_BIND=172.20.0.1
+Environment=SHIM_PORT=18800
+Environment=BROWSERLESS_URL=http://172.20.0.31:3000
+Environment=SHIM_CACHE_DIR=/var/lib/render-shim
+ExecStart=/usr/bin/python3 /opt/render-shim/render_shim.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -16,6 +16,7 @@ from astrbot.api.star import StarTools
 
 from ...shared.constants import DEFAULT_ATRI_ASSETS_CDN_URL, PLUGIN_NAME
 from ...utils.logger import logger
+from ..reporting.deferred_render import parse_retry_delays
 from .config_migrator import ConfigMigrator
 
 if TYPE_CHECKING:
@@ -383,7 +384,7 @@ class ConfigManager:
                 "type": group.get("t2i_r1_type", "png"),
                 "quality": group.get("t2i_r1_quality", 100),
                 "device_scale_factor_level": group.get("t2i_r1_device_scale", "ultra"),
-                "timeout": group.get("t2i_r1_timeout", 30000),
+                "timeout": group.get("t2i_r1_timeout", 35000),
                 "viewport_width": viewport_width,
                 "viewport_height": viewport_height,
             },
@@ -393,7 +394,7 @@ class ConfigManager:
                 "type": group.get("t2i_r2_type", "jpeg"),
                 "quality": group.get("t2i_r2_quality", 80),
                 "device_scale_factor_level": group.get("t2i_r2_device_scale", "normal"),
-                "timeout": group.get("t2i_r2_timeout", 60000),
+                "timeout": group.get("t2i_r2_timeout", 90000),
                 "viewport_width": viewport_width,
                 "viewport_height": viewport_height,
             },
@@ -436,6 +437,23 @@ class ConfigManager:
         return self._get_group("t2i_rendering").get(
             "t2i_atri_font_mirror",
             DEFAULT_ATRI_ASSETS_CDN_URL,
+        )
+
+    def get_t2i_deferred_retry_enabled(self) -> bool:
+        """获取是否启用渲染失败后的延时补渲染补发。"""
+        return bool(self._get_group("t2i_rendering").get("t2i_deferred_retry", True))
+
+    def get_t2i_deferred_retry_delays(self) -> list[float]:
+        """获取延时补渲染各次等待秒数。
+
+        配置项为逗号分隔的数字串（默认 ``180,300``），解析逻辑见
+        :func:`parse_retry_delays`，解析失败时回退到默认间隔。
+
+        Returns:
+            list[float]: 各次重试前的等待秒数。
+        """
+        return parse_retry_delays(
+            self._get_group("t2i_rendering").get("t2i_deferred_retry_delays", "180,300")
         )
 
     def get_llm_provider_id(self) -> str:
