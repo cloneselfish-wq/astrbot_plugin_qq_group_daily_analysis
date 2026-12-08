@@ -147,6 +147,34 @@ def diagnose_non_image_payload(data: bytes) -> str:
     return f"渲染服务返回了{response_kind}内容，未得到图片。"
 
 
+def resolve_render_retry_backoff(error_text: str | None) -> float:
+    """根据渲染失败原因推算下一轮回退的等待秒数。
+
+    远程 T2I 网关在过载时会返回「no available server」「502/504」等瞬时错误，
+    立刻重试大概率仍落在同一批不可用实例上，需要更长的退避；而页面级错误
+    （字体外链拉取失败、渲染内部 500）换一轮参数即可，短退避足够。
+
+    Args:
+        error_text: 上一轮渲染的诊断错误文本，允许为空。
+
+    Returns:
+        建议等待的秒数。
+    """
+    text = (error_text or "").lower()
+    transient_markers = (
+        "no available server",
+        "bad gateway",
+        "gateway timeout",
+        "deadline exceeded",
+        "502",
+        "503",
+        "504",
+    )
+    if any(marker in text for marker in transient_markers):
+        return 8.0
+    return 3.0
+
+
 def resolve_t2i_viewport_options(
     html_content: str, image_options: ScreenshotOptions
 ) -> tuple[ScreenshotOptions, str]:
