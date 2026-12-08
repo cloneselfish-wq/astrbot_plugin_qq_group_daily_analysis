@@ -199,20 +199,21 @@ async def test_switching_environment_does_not_affect_concurrent_report(rendering
         generator.generate_image_report(create_analysis_result(), "123", first_render)
     )
     try:
-        await asyncio.wait_for(fallback_started.wait(), timeout=1)
+        # 首轮失败后按诊断结果退避数秒才进入下一轮，等待上限需覆盖退避窗口。
+        await asyncio.wait_for(fallback_started.wait(), timeout=6)
         assert manager.config == original
         second_render = AsyncMock(return_value=png)
         await asyncio.wait_for(
             generator.generate_image_report(
                 create_analysis_result(), "456", second_render
             ),
-            timeout=1,
+            timeout=6,
         )
         second_html = second_render.await_args.args[0]
         assert "https://mainland.example/gh/" in second_html
         assert "https://overseas.example" not in second_html
         release.set()
-        assert (await asyncio.wait_for(first, timeout=1))[0]
+        assert (await asyncio.wait_for(first, timeout=6))[0]
     finally:
         release.set()
         if not first.done():

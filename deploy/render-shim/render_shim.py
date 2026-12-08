@@ -76,8 +76,7 @@ IMAGE_MIRRORS = (
 )
 """镜像替换表：fastly.jsdelivr.net 在国内 TCP 握手就要 18s，必须换掉。"""
 BLANK_PIXEL = (
-    "data:image/gif;base64,"
-    "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 )
 """1x1 透明图，下载失败时顶替原图，保证渲染不被外链卡住。"""
 
@@ -118,7 +117,7 @@ def _render_html(tmpl: str, tmpldata: dict) -> str:
         return tmpl
     try:
         return jinja2.Template(tmpl).render(**tmpldata)
-    except Exception:  # noqa: BLE001 - 模板异常不应让渲染整体失败
+    except Exception:
         return tmpl
 
 
@@ -169,9 +168,12 @@ def _cache_image(url: str) -> str | None:
     digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:24]
     cached = ASSET_CACHE_DIR / f"{digest}{suffix}"
     try:
-        if cached.exists() and time.time() - cached.stat().st_mtime < ASSET_TTL_SECONDS:
-            if cached.stat().st_size > 128:
-                return cached.name
+        if (
+            cached.exists()
+            and time.time() - cached.stat().st_mtime < ASSET_TTL_SECONDS
+            and cached.stat().st_size > 128
+        ):
+            return cached.name
     except OSError:
         pass
 
@@ -180,7 +182,7 @@ def _cache_image(url: str) -> str | None:
             request = urllib.request.Request(candidate, headers=_HTTP_HEADERS)
             with urllib.request.urlopen(request, timeout=ASSET_TIMEOUT_SECONDS) as resp:
                 data = resp.read()
-        except Exception:  # noqa: BLE001 - 单张失败不影响整体渲染
+        except Exception:
             continue
         if not data or len(data) < 128:
             continue
@@ -220,7 +222,7 @@ def _localize_external_images(html: str) -> tuple[str, int, int]:
 
     ok = 0
     degraded = 0
-    for url, name in zip(ordered, resolved):
+    for url, name in zip(ordered, resolved, strict=True):
         if name is None:
             degraded += 1
             html = html.replace(url, BLANK_PIXEL)
@@ -298,7 +300,7 @@ def _post_browserless(payload: dict) -> tuple[bytes, str]:
     except urllib.error.HTTPError as exc:
         detail = exc.read()[:300].decode("utf-8", "replace")
         raise RuntimeError(f"browserless HTTP {exc.code}: {detail}") from exc
-    except Exception as exc:  # noqa: BLE001 - 网络异常统一转成渲染失败
+    except Exception as exc:
         raise RuntimeError(f"browserless 请求失败: {exc}") from exc
 
     for kind, (magic, _mime) in _image_magic.items():
@@ -330,7 +332,7 @@ def _official_endpoints() -> tuple[str, ...]:
                 for ep in payload.get("data", [])
                 if ep.get("active") and ep.get("url")
             )
-        except Exception as exc:  # noqa: BLE001 - 拉列表失败不影响主流程
+        except Exception as exc:
             print(f"[render-shim] 拉取官方端点失败: {exc}", flush=True)
         result = urls or FALLBACK_ENDPOINTS
         _endpoint_cache = (time.time(), result)
@@ -383,7 +385,7 @@ def _render_remote(html: str, options: dict) -> tuple[bytes, str]:
                 if data.startswith(magic):
                     return data, kind
             raise RuntimeError("回退响应非图片")
-        except Exception as exc:  # noqa: BLE001 - 逐个端点尝试
+        except Exception as exc:
             last_error = exc
             print(f"[render-shim] 回退端点失败 {endpoint}: {exc}", flush=True)
     raise RuntimeError(f"远端回退全部失败: {last_error}")
@@ -467,7 +469,7 @@ class ShimHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
+    def do_GET(self) -> None:
         """提供渲染产物下载、本地图片缓存与健康检查。"""
         path = self.path.split("?", 1)[0]
         if path in {"/health", "/healthz"}:
@@ -483,7 +485,7 @@ class ShimHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"code": -1, "message": "not found"})
 
-    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
+    def do_POST(self) -> None:
         """处理 ``/text2img/generate`` 渲染请求。"""
         path = self.path.split("?", 1)[0]
         if not path.endswith("/generate"):
@@ -521,7 +523,7 @@ class ShimHandler(BaseHTTPRequestHandler):
                     f"[render-shim] 外链图片已本地化 {inlined} 张，降级 {degraded} 张",
                     flush=True,
                 )
-        except Exception as exc:  # noqa: BLE001 - 内联失败不应中断渲染
+        except Exception as exc:
             print(f"[render-shim] 图片内联异常，按原样渲染: {exc}", flush=True)
         image: bytes | None = None
         kind = "png"
@@ -539,7 +541,7 @@ class ShimHandler(BaseHTTPRequestHandler):
             except RuntimeError as fallback_error:
                 self._send_json(502, {"code": -1, "message": str(fallback_error)})
                 return
-        except Exception as exc:  # noqa: BLE001 - 兜底，避免 handler 线程静默退出
+        except Exception as exc:
             print(f"[render-shim] 未预期异常: {exc}", flush=True)
             self._send_json(500, {"code": -1, "message": str(exc)})
             return

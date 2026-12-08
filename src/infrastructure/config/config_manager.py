@@ -25,6 +25,7 @@ from ...shared.constants import (
 from ...shared.trace_context import TraceContext
 from ...shared.type_guards import is_object_list, is_string_mapping
 from ...utils.logger import logger
+from ..reporting.deferred_render import parse_retry_delays
 from .config_migrator import ConfigMigrator, UpgradeProtectionState
 from .rendering_config import (
     DEFAULT_CUSTOM_T2I_REQUEST_TIMEOUT_MS,
@@ -497,6 +498,23 @@ class ConfigManager:
             except ValueError as exc:
                 logger.warning(f"渲染方案配置无效，将使用默认海外、内地方案: {exc}")
         return parse_rendering_strategies(list(DEFAULT_RENDERING_STRATEGY_PRESETS))
+
+    def get_t2i_deferred_retry(self) -> bool:
+        """是否在渲染彻底失败后登记延时补渲染任务。
+
+        Returns:
+            开启时为 True；配置缺失或类型异常按默认开启处理。
+        """
+        return self._get_scalar("t2i_rendering", "t2i_deferred_retry", True)
+
+    def get_t2i_deferred_retry_delays(self) -> list[float]:
+        """读取补渲染各轮等待间隔（秒）。
+
+        Returns:
+            正数秒数列表；空值、全非法或未配置时回退默认的 180、300 秒。
+        """
+        raw = self.get_group("t2i_rendering").get("t2i_deferred_retry_delays")
+        return parse_retry_delays(raw)
 
     def get_t2i_rendering_strategies(self) -> list[RenderingStrategyOptions]:
         """将方案转换为T2I参数，资源环境由插件消费，不传给 T2I。"""

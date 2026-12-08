@@ -16,7 +16,7 @@ from .image_preparation import (
     ImagePreparationSource,
     ImageReportRequest,
 )
-from .render_diagnostics import summarize_render_error
+from .render_diagnostics import resolve_render_retry_backoff, summarize_render_error
 from .render_trace import render_span
 
 if TYPE_CHECKING:
@@ -83,6 +83,13 @@ class ImageReportSession:
                 logger.warning(f"第 {index} 次图片生成失败：{last_error}")
                 if expired:
                     break
+                # 网关瞬时错误立刻重试大概率落在同一批不可用实例上，按错误类型退避；
+                # 剩余时间不够「退避 + 一轮完整渲染」时直接进入下一方案，避免空等。
+                remaining = deadline - asyncio.get_running_loop().time()
+                backoff = resolve_render_retry_backoff(last_error)
+                if index < len(strategies) and remaining > backoff + 5:
+                    logger.debug(f"第 {index} 次失败后退避 {backoff:g} 秒再试下一方案")
+                    await asyncio.sleep(backoff)
             last = attempt.info if attempt else None
             logger.error(
                 f"图片生成未成功，最后一次失败原因：{last_error}"

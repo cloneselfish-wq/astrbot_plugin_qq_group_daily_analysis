@@ -18,6 +18,7 @@ from ...shared.constants import AnalysisStage
 from ...shared.trace_context import TraceContext, strip_control_characters
 from ...shared.type_guards import is_object_list, is_string_mapping
 from ...utils.logger import logger
+from .deferred_render import DeferredRenderScheduler
 from .html_renderer import bind_group_html_renderer
 from .report_identity import report_identity
 from .report_image import save_report_image
@@ -58,6 +59,24 @@ class ReportDispatcher:
         self._html_render_func: Callable[..., Awaitable[str | bytes | None]] | None = (
             None
         )
+        self._deferred_render: DeferredRenderScheduler | None = None
+
+    def _deferred_scheduler(self) -> DeferredRenderScheduler:
+        """按需创建补渲染调度器，未开启补渲染的实例不占用事件循环资源。
+
+        Returns:
+            当前分发器共用的延迟补渲染调度器。
+        """
+        if self._deferred_render is None:
+            self._deferred_render = DeferredRenderScheduler()
+        return self._deferred_render
+
+    async def close_deferred_renders(self) -> None:
+        """取消所有排队中的补渲染任务，插件停止时调用。"""
+        scheduler = self._deferred_render
+        self._deferred_render = None
+        if scheduler is not None:
+            await scheduler.close()
 
     def set_html_render(
         self, render_func: Callable[..., Awaitable[str | bytes | None]]
@@ -170,7 +189,20 @@ class ReportDispatcher:
         html_render = bind_group_html_renderer(
             self._html_render_func, group_id, platform_id
         )
+        trace = TraceContext.current()
+        override_theme = (
+            str(trace.metadata.get("override_template_name") or "").strip()
+            if trace
+            else ""
+        )
+        template_theme = (
+            template_theme
+            or override_theme
+            or self.config_manager.get_report_template()
+            or "scrapbook"
+        )
         image_url = None
+        html_for_retry: str | None = None
         try:
             adapter = (
                 self.message_sender.bot_manager.get_adapter(platform_id)
@@ -178,18 +210,6 @@ class ReportDispatcher:
                 else None
             )
             identity = report_identity(adapter, group_id, platform_id)
-            trace = TraceContext.current()
-            override_theme = (
-                str(trace.metadata.get("override_template_name") or "").strip()
-                if trace
-                else ""
-            )
-            template_theme = (
-                template_theme
-                or override_theme
-                or self.config_manager.get_report_template()
-                or "scrapbook"
-            )
 
             if trace:
                 async with trace.span_async(
@@ -198,7 +218,7 @@ class ReportDispatcher:
                 ):
                     (
                         image_url,
-                        _html_content,
+                        html_for_retry,
                     ) = await self.report_generator.generate_image_report(
                         analysis_result,
                         group_id,
@@ -209,7 +229,7 @@ class ReportDispatcher:
             else:
                 (
                     image_url,
-                    _html_content,
+                    html_for_retry,
                 ) = await self.report_generator.generate_image_report(
                     analysis_result,
                     group_id,
@@ -219,7 +239,17 @@ class ReportDispatcher:
                 )
         except Exception as e:
             logger.error(f"[{trace_id}] Failed to generate image report: {e}")
-            # image_url and html_content remain None
+            # image_url 与 html_for_retry 保持 None，交由后续流程回退文本
+
+        # 3. 渲染彻底失败时登记延时补渲染，端点恢复后自动补发图片
+        if not image_url and html_for_retry:
+            self._schedule_deferred_image(
+                group_id=group_id,
+                platform_id=platform_id,
+                analysis_result=analysis_result,
+                template_theme=template_theme,
+                trace_id=trace_id,
+            )
 
         # 4. 发送图片
         sent = False
@@ -356,6 +386,99 @@ class ReportDispatcher:
             f"[{trace_id}] Image dispatch failed, falling back to text report."
         )
         return await self._dispatch_text(group_id, analysis_result, platform_id)
+
+    def _schedule_deferred_image(
+        self,
+        *,
+        group_id: str,
+        platform_id: str | None,
+        analysis_result: AnalysisResultPayload,
+        template_theme: str,
+        trace_id: str,
+    ) -> bool:
+        """登记渲染彻底失败后的延时补渲染任务。
+
+        Args:
+            group_id: 报告目标群 ID。
+            platform_id: 发起本次分析的机器人实例 ID。
+            analysis_result: 本次分析结果快照，到期后用于重新装配渲染数据。
+            template_theme: 本次报告主题。
+            trace_id: 追踪 ID，同时作为任务去重键。
+
+        Returns:
+            是否成功登记；未开启补渲染、缺少生成器或没有可用渲染入口时为 False。
+        """
+        generator = self.report_generator
+        if generator is None or not self.config_manager.get_t2i_deferred_retry():
+            return False
+        render_func = self._html_render_func
+        if render_func is None and not any(
+            plan["render_service"] in ("custom", "typst")
+            for plan in self.config_manager.get_t2i_rendering_strategy_config()
+        ):
+            return False
+
+        async def render_factory() -> str | None:
+            """到期后按当时的实例信息重新渲染一次。
+
+            Returns:
+                图片路径或 Base64 URI，仍失败时为 None。
+            """
+            adapter = (
+                self.message_sender.bot_manager.get_adapter(platform_id)
+                if platform_id
+                else None
+            )
+            image_path, _html = await generator.generate_image_report(
+                analysis_result,
+                group_id,
+                bind_group_html_renderer(render_func, group_id, platform_id),
+                **report_identity(adapter, group_id, platform_id),
+                template_theme=template_theme,
+            )
+            return image_path
+
+        async def on_image(image_url: str) -> None:
+            """把补渲染成功的图片归档并发送到原群。
+
+            Args:
+                image_url: 补渲染得到的图片路径或 Base64 URI。
+            """
+            try:
+                reports_dir = generator.data_dir / "reports"
+                reports_dir.mkdir(parents=True, exist_ok=True)
+                ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                eff_trace_id = strip_control_characters(trace_id or "")
+                suffix = f"_{eff_trace_id}" if eff_trace_id else ""
+                saved = save_report_image(
+                    image_url, reports_dir / f"report_{group_id}_{ts_str}{suffix}.jpg"
+                )
+                logger.info(f"[{trace_id}] 补发图片已归档: {saved.name}")
+            except Exception as exc:
+                logger.warning(f"[{trace_id}] 补发图片归档失败: {exc}")
+
+            caption = (
+                "补发：图片版报告（首次渲染时渲染服务不可用，现已恢复）"
+                if self.config_manager.get_show_report_caption()
+                else ""
+            )
+            sent = await self.message_sender.send_image_smart(
+                group_id, image_url, caption, platform_id
+            )
+            if not sent:
+                logger.warning(f"[{trace_id}] 补发图片报告失败，群: {group_id}")
+                return
+            try:
+                await self.try_upload_image(group_id, image_url, platform_id)
+            except Exception as exc:
+                logger.warning(f"[{trace_id}] 补发图片备份失败: {exc}")
+
+        return self._deferred_scheduler().schedule(
+            job_key=trace_id or f"{group_id}_{int(time.time())}",
+            delays=self.config_manager.get_t2i_deferred_retry_delays(),
+            render_factory=render_factory,
+            on_image=on_image,
+        )
 
     async def _dispatch_html(
         self,

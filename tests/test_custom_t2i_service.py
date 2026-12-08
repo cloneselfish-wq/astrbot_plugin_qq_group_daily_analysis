@@ -670,7 +670,7 @@ async def test_cancelled_environment_preparation_records_current_attempt(
         task = asyncio.create_task(
             generator.generate_image_report(create_analysis_result(), "123", callback)
         )
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 6)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

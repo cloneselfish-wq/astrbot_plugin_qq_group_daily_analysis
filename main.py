@@ -451,6 +451,8 @@ class GroupDailyAnalysis(Star):
 
             if self.auto_scheduler:
                 logger.debug("正在停止自动调度器...")
+                # 先取消排队中的延时补渲染，避免调度器停止后仍有后台渲染任务补发图片。
+                await self.auto_scheduler.report_dispatcher.close_deferred_renders()
                 await self.auto_scheduler.shutdown(self.context)
 
             if self.template_preview_router:
